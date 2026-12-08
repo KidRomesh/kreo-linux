@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""kreo-tray v0.2 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)"""
-import os, sys, threading
+"""kreo-tray v0.3 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)
+   v0.3: hotplug. Starts without the dongle, survives unplug/replug."""
+import os, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QIcon, QAction, QActionGroup, QColor, QPixmap
@@ -9,6 +10,7 @@ from kreolib import (KreoMouse, KreoError, LIGHT_MODES, NUM_STAGES,
                      POLL_INTERVAL, load_table, load_colors)
 
 LOW_BATTERY = 20
+RETRY_SECONDS = 2
 
 
 def swatch(hexcolor):
@@ -18,28 +20,37 @@ def swatch(hexcolor):
 
 
 class Bridge(QObject):
-    status = Signal(object)          # carries Status from the reader thread
+    status = Signal(object)          # Status from the worker thread
+    connected = Signal(str)          # device path
+    disconnected = Signal()
 
 
 class KreoTray:
     def __init__(self, app):
         self.app = app
-        self.m = KreoMouse()
+        self.m = None
+        self.lock = threading.Lock()
+        self.running = True
         self.last = None
-        self.tray = QSystemTrayIcon(QIcon.fromTheme("input-mouse"))
-        self.tray.setToolTip("Kreo Hawk Pro\nWaiting for status… (press the DPI button)")
+        self.ever_connected = False
+
+        base = QIcon.fromTheme("input-mouse")
+        self.icon_on = base
+        self.icon_off = QIcon(base.pixmap(64, 64, QIcon.Mode.Disabled))
+        self.tray = QSystemTrayIcon(self.icon_off)
+        self.tray.setToolTip("Kreo Hawk Pro\nWaiting for dongle…")
 
         menu = QMenu()
         t = load_table()
         self.stage_acts = self.group(menu, "DPI stage",
             [(i, f"Stage {i}: {t[i - 1]} DPI") for i in range(1, NUM_STAGES + 1)],
-            lambda k: self.do(self.m.set_stage, k))
+            lambda k: self.do("set_stage", k))
         self.poll_acts = self.group(menu, "Polling rate",
             [(hz, f"{hz} Hz") for hz in sorted(POLL_INTERVAL)],
-            lambda k: self.do(self.m.set_polling, k))
+            lambda k: self.do("set_polling", k))
         self.light_acts = self.group(menu, "Lighting",
             [(name, name.replace("-", " ").title()) for name in LIGHT_MODES],
-            lambda k: self.do(self.m.set_light, k))
+            lambda k: self.do("set_light", k))
 
         colour_menu = menu.addMenu("Stage colours")
         self.colour_acts = {}
@@ -58,8 +69,11 @@ class KreoTray:
 
         self.bridge = Bridge()
         self.bridge.status.connect(self.on_status)
-        threading.Thread(target=self.reader, daemon=True).start()
+        self.bridge.connected.connect(self.on_connected)
+        self.bridge.disconnected.connect(self.on_disconnected)
+        threading.Thread(target=self.worker, daemon=True).start()
 
+    # ---------- menus ----------
     def group(self, menu, title, items, handler):
         sub = menu.addMenu(title)
         grp = QActionGroup(sub)
@@ -85,32 +99,75 @@ class KreoTray:
         current = QColor("#" + load_colors()[stage - 1])
         chosen = QColorDialog.getColor(current, None, f"Kreo: stage {stage} colour")
         if chosen.isValid():
-            hexcolor = chosen.name()[1:]   # '#7b83ff' -> '7b83ff'
-            if self.do(self.m.set_stage_color, stage, hexcolor):
+            hexcolor = chosen.name()[1:]
+            if self.do("set_stage_color", stage, hexcolor):
                 self.refresh_colours()
                 self.notify(f"Stage {stage} colour", f"#{hexcolor}")
 
-    def do(self, fn, *args):
+    def do(self, method, *args):
+        with self.lock:
+            m = self.m
+        if m is None:
+            self.notify("Kreo", "Mouse not connected: plug in the dongle",
+                        QSystemTrayIcon.Warning)
+            return False
         try:
-            fn(*args)
+            getattr(m, method)(*args)
             return True
-        except (KreoError, ValueError) as e:
+        except (KreoError, ValueError, OSError) as e:
             self.notify("Kreo", str(e), QSystemTrayIcon.Warning)
             return False
 
     def notify(self, title, body, icon=QSystemTrayIcon.Information):
         self.tray.showMessage(title, body, icon, 3000)
 
-    def reader(self):                      # background thread
-        while True:
+    # ---------- background worker: connect, listen, reconnect ----------
+    def worker(self):
+        while self.running:
             try:
-                s = self.m.read_status()
+                m = KreoMouse()
+            except KreoError:              # not plugged in / no permission yet
+                time.sleep(RETRY_SECONDS)
+                continue
+            with self.lock:
+                self.m = m
+            self.bridge.connected.emit(m.path)
+            try:
+                while self.running:
+                    s = m.read_status(timeout=RETRY_SECONDS)
+                    if s:
+                        self.bridge.status.emit(s)
+                    elif not os.path.exists(m.path):
+                        raise OSError("device node vanished")
             except OSError:
-                return
-            if s:
-                self.bridge.status.emit(s)
+                pass                       # unplugged
+            with self.lock:
+                self.m = None
+            try:
+                m.close()
+            except OSError:
+                pass
+            if self.running:
+                self.bridge.disconnected.emit()
+                time.sleep(RETRY_SECONDS)
 
-    def on_status(self, s):                # runs on the GUI thread
+    # ---------- GUI-thread handlers ----------
+    def on_connected(self, path):
+        self.tray.setIcon(self.icon_on)
+        self.tray.setToolTip("Kreo Hawk Pro\nConnected: press the DPI button for status")
+        if self.ever_connected:
+            self.notify("Kreo reconnected", path)
+        self.ever_connected = True
+        self.last = None
+
+    def on_disconnected(self):
+        self.tray.setIcon(self.icon_off)
+        self.tray.setToolTip("Kreo Hawk Pro\nDongle disconnected: waiting…")
+        self.notify("Kreo dongle disconnected", "Plug it back in; I'll reconnect automatically",
+                    QSystemTrayIcon.Warning)
+        self.last = None
+
+    def on_status(self, s):
         if s == self.last:
             return
         dpi = load_table()[s.stage - 1] if 1 <= s.stage <= NUM_STAGES else "?"
@@ -133,18 +190,22 @@ class KreoTray:
         self.last = s
 
     def quit(self):
+        self.running = False
+        with self.lock:
+            m, self.m = self.m, None
+        if m:
+            try:
+                m.close()
+            except OSError:
+                pass
         self.tray.hide()
-        self.m.close()
         self.app.quit()
 
 
 def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    try:
-        KreoTray.instance = KreoTray(app)
-    except KreoError as e:
-        sys.exit(f"⚠️  {e}")
+    KreoTray.instance = KreoTray(app)
     sys.exit(app.exec())
 
 
