@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
-"""kreo v0.5 - CLI for Kreo Hawk Pro (2.4GHz dongle)
+"""kreo v0.6 - CLI for Kreo Hawk Pro (2.4GHz dongle)
    protocol: 'yuandaxin' V3, feature report 0x06
    packet:   [06][cmd][seq][len][checksum][payload...] padded to 32 bytes
    checksum: sum of every byte except the checksum itself, & 0xFF
    DPI:      (dpi // 100) - 1, 2 bytes LE, 7 slots
-   stage change = short packet (len=2, but buffer still carries the full
+   stage change = short packet (len=2, buffer still carries the full
    table, because the firmware reads the whole buffer) + full packet
+   lighting: cmd 06, len 01, buffer [ff][mode][bri<<4|speed][dir][40][9e]
 """
 import fcntl, glob, json, os, sys, time
 
 VID_PID = "000004F3:0000026F"
 REPORT_CMD = 0x06
-CMD_DPI, CMD_POLLING = 0x02, 0x04
+CMD_DPI, CMD_POLLING, CMD_LIGHT = 0x02, 0x04, 0x06
 POLL_INTERVAL = {1000: 0x01, 500: 0x02, 250: 0x04, 125: 0x08}
 DPI_TRAILER = [0x03, 0x01]
 CONFIG = os.path.expanduser("~/.config/kreo/dpi.json")
 DEFAULT_TABLE = [400, 800, 1600, 2400, 3200, 6400, 12000]
 NUM_STAGES = 6
 STAGE_MASK = (1 << NUM_STAGES) - 1
+LIGHT_MODES = ["off", "rainbow-flow", "breathe", "steady",
+               "neon", "marquee", "rainbow-steady", "wave"]
+LIGHT_HEAD = 0xFF                 # unknown, constant in every capture
+LIGHT_TAIL = [0x40, 0x9E]         # unknown, constant in every capture
 
 def find_config_hidraw():
     for ue in sorted(glob.glob("/sys/class/hidraw/hidraw*/device/uevent")):
@@ -101,11 +106,16 @@ def apply_stage(fd, stage, table):
     ok2 = send_cmd(fd, CMD_DPI, full, pad=0xFF)
     return ok1 and ok2
 
+def light_payload(mode, bri, spd, rev):
+    return [LIGHT_HEAD, mode, (bri << 4) | spd, 1 if rev else 0] + LIGHT_TAIL
+
 def usage():
     sys.exit("usage: kreo polling {1000|500|250|125}\n"
              "       kreo stage {1-6}\n"
              "       kreo dpi {1-6} {100-12000, step 100}\n"
-             "       kreo table")
+             "       kreo table\n"
+             "       kreo light MODE [brightness 1-4] [speed 1-3] [fwd|rev]\n"
+             "         MODE: " + ", ".join(LIGHT_MODES))
 
 def main():
     a = sys.argv[1:]
@@ -137,6 +147,19 @@ def main():
             if ok:
                 save_table(t)
             print(f"✅ Stage {s} set to {d} DPI (now active)" if ok else "⚠️  No ACK (wiggle the mouse and retry)")
+        elif a[0] == "light" and 2 <= len(a) <= 5 and a[1] in LIGHT_MODES:
+            mode = LIGHT_MODES.index(a[1])
+            bri = a[2] if len(a) > 2 else "4"
+            spd = a[3] if len(a) > 3 else "3"
+            dirn = a[4] if len(a) > 4 else "fwd"
+            if not (bri.isdigit() and 1 <= int(bri) <= 4 and
+                    spd.isdigit() and 1 <= int(spd) <= 3 and dirn in ("fwd", "rev")):
+                usage()
+            ok = send_cmd(fd, CMD_LIGHT,
+                          light_payload(mode, int(bri), int(spd), dirn == "rev"),
+                          pad=0xFF, length=1)
+            print(f"✅ Light: {a[1]}, brightness {bri}, speed {spd}, {dirn}" if ok
+                  else "⚠️  No ACK (wiggle the mouse and retry)")
         else:
             usage()
     finally:
