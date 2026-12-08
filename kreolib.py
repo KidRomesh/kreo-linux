@@ -1,8 +1,8 @@
 """kreolib - control library for the Kreo Hawk Pro (2.4GHz dongle)
    protocol: 'yuandaxin' V3, feature report 0x06
-   packet:   [06][cmd][seq][len][checksum][payload...] padded to 32 bytes
+   packet:   [06][cmd][seq][flag][checksum][payload...] padded to 32 bytes
    checksum: sum of every byte except the checksum itself, & 0xFF
-   rule:     the firmware parses the WHOLE buffer, ignoring len. Never pad with zeros.
+   flag:     01 single frame; 02 / 12 for the two DPI frames
 """
 import fcntl, glob, json, os, select, time
 from collections import namedtuple
@@ -10,7 +10,7 @@ from collections import namedtuple
 VID_PID = "000004F3:0000026F"
 CONFIG_DESC_SIZE = 131
 REPORT_CMD, REPORT_STATUS, REPORT_INFO = 0x06, 0x04, 0x05
-CMD_DPI, CMD_POLLING, CMD_LIGHT = 0x02, 0x04, 0x06
+CMD_DPI, CMD_COLORS, CMD_POLLING, CMD_LIGHT = 0x02, 0x03, 0x04, 0x06
 
 POLL_INTERVAL = {1000: 0x01, 500: 0x02, 250: 0x04, 125: 0x08}
 NUM_STAGES = 6
@@ -22,6 +22,9 @@ LIGHT_MODES = ["off", "rainbow-flow", "breathe", "steady",
 LIGHT_HEAD = 0xFF                  # unknown, constant in every capture
 LIGHT_TAIL = [0x40, 0x9E]          # unknown, constant in every capture
 CONFIG = os.path.expanduser("~/.config/kreo/dpi.json")
+COLORS_CONFIG = os.path.expanduser("~/.config/kreo/colors.json")
+DEFAULT_COLORS = ["ff0000", "0000ff", "00ff00", "ff8000",
+                  "00ffff", "ff00ff", "ffffff", "ffffff"]
 
 Status = namedtuple("Status", "stage polling_hz battery light_mode")
 
@@ -44,21 +47,27 @@ def find_config_hidraw():
     return None
 
 
-def load_table():
+def _load_json(path, length, default):
     try:
-        with open(CONFIG) as f:
-            t = json.load(f)
-        if isinstance(t, list) and len(t) == 7:
-            return t
+        with open(path) as f:
+            v = json.load(f)
+        if isinstance(v, list) and len(v) == length:
+            return v
     except (OSError, ValueError):
         pass
-    return list(DEFAULT_TABLE)
+    return list(default)
 
 
-def save_table(t):
-    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-    with open(CONFIG, "w") as f:
-        json.dump(t, f)
+def _save_json(path, value):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(value, f)
+
+
+def load_table():  return _load_json(CONFIG, 7, DEFAULT_TABLE)
+def save_table(t): _save_json(CONFIG, t)
+def load_colors():  return _load_json(COLORS_CONFIG, 8, DEFAULT_COLORS)
+def save_colors(c): _save_json(COLORS_CONFIG, c)
 
 
 def _ioc(nr, size):
@@ -118,12 +127,12 @@ class KreoMouse:
         n = fcntl.ioctl(self.fd, _ioc(0x07, len(buf)), buf, True)
         return bytes(buf[:n])
 
-    def _build(self, cmd, payload, pad, length):
+    def _build(self, cmd, payload, pad, flag):
         while True:
             self._seq = (self._seq + 1) & 0xFF
             pkt = bytearray([pad] * 32)
             pkt[0:5] = bytes([REPORT_CMD, cmd, self._seq,
-                              len(payload) if length is None else length, 0])
+                              len(payload) if flag is None else flag, 0])
             pkt[5:5 + len(payload)] = bytes(payload)
             csum = sum(pkt) & 0xFF
             if csum != 0:                  # firmware NACKs checksum 00
@@ -155,13 +164,13 @@ class KreoMouse:
         self._send(CMD_POLLING, [POLL_INTERVAL[hz]])
 
     def apply_stage(self, stage, table):
-        """Kontrol's two-step: short (len=2, full table in buffer) + full."""
+        """Kontrol's two frames: flag 02 then flag 12, same buffer."""
         if not 1 <= stage <= NUM_STAGES:
             raise ValueError(f"stage must be 1-{NUM_STAGES}")
         full = _dpi_payload(stage - 1, table)
-        self._send(CMD_DPI, full, pad=0xFF, length=2)
+        self._send(CMD_DPI, full, pad=0xFF, length=0x02)
         time.sleep(0.05)
-        self._send(CMD_DPI, full, pad=0xFF)
+        self._send(CMD_DPI, full, pad=0xFF, length=0x12)
 
     def set_stage(self, stage):
         self.apply_stage(stage, load_table())
@@ -175,6 +184,8 @@ class KreoMouse:
         save_table(t)
 
     def set_light(self, mode, brightness=4, speed=3, reverse=False):
+        """Brightness only affects steady / rainbow-steady,
+           speed affects the animated modes, direction only rainbow-flow."""
         if isinstance(mode, str):
             if mode not in LIGHT_MODES:
                 raise ValueError(f"mode must be one of {', '.join(LIGHT_MODES)}")
@@ -183,7 +194,23 @@ class KreoMouse:
             raise ValueError("brightness 1-4, speed 1-3")
         payload = [LIGHT_HEAD, mode, (brightness << 4) | speed,
                    1 if reverse else 0] + LIGHT_TAIL
-        self._send(CMD_LIGHT, payload, pad=0xFF, length=1)
+        self._send(CMD_LIGHT, payload, pad=0xFF, length=0x01)
+
+    def set_stage_color(self, stage, hexcolor):
+        """cmd 0x03: 8 x RGB (one per stage) + FF FF FF, single frame."""
+        hexcolor = hexcolor.lstrip("#").lower()
+        if len(hexcolor) != 6 or any(ch not in "0123456789abcdef" for ch in hexcolor):
+            raise ValueError("colour must be hex, like ff8000")
+        if not 1 <= stage <= NUM_STAGES:
+            raise ValueError(f"stage must be 1-{NUM_STAGES}")
+        c = load_colors()
+        c[stage - 1] = hexcolor
+        payload = []
+        for h in c:
+            payload += list(bytes.fromhex(h))
+        payload += [0xFF] * 3
+        self._send(CMD_COLORS, payload, pad=0xFF, length=0x01)
+        save_colors(c)
 
     def read_status(self, timeout=None):
         """Wait for the next status report from the mouse.

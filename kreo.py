@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""kreo v0.7 - CLI for Kreo Hawk Pro (2.4GHz dongle), built on kreolib"""
+"""kreo v0.8 - CLI for Kreo Hawk Pro (2.4GHz dongle), built on kreolib"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from kreolib import KreoMouse, KreoError, LIGHT_MODES, NUM_STAGES, load_table
+from kreolib import KreoMouse, KreoError, LIGHT_MODES, NUM_STAGES, load_table, load_colors
 
 USAGE = """usage: kreo polling {1000|500|250|125}
        kreo stage {1-6}
        kreo dpi {1-6} {100-12000, step 100}
+       kreo color {1-6} HEX           (e.g. kreo color 4 7b83ff)
        kreo table
        kreo status
        kreo light MODE [brightness 1-4] [speed 1-3] [fwd|rev]
@@ -26,8 +27,9 @@ def main():
     cmd, args = a[0], a[1:]
 
     if cmd == "table":
-        for i, d in enumerate(load_table()[:NUM_STAGES], 1):
-            print(f"stage {i}: {d} DPI")
+        t, c = load_table(), load_colors()
+        for i in range(NUM_STAGES):
+            print(f"stage {i + 1}: {t[i]} DPI  #{c[i]}")
         return
 
     try:
@@ -44,6 +46,10 @@ def main():
                 s, d = num(args[0]), num(args[1])
                 m.set_dpi(s, d)
                 print(f"✅ Stage {s} set to {d} DPI (now active)")
+            elif cmd == "color" and len(args) == 2:
+                s = num(args[0])
+                m.set_stage_color(s, args[1])
+                print(f"✅ Stage {s} colour set to #{args[1].lstrip('#').lower()}")
             elif cmd == "light" and 1 <= len(args) <= 4:
                 mode = args[0]
                 bri = num(args[1]) if len(args) > 1 else 4
