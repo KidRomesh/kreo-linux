@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""kreo-tray v0.1 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)"""
+"""kreo-tray v0.2 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)"""
 import os, sys, threading
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QIcon, QAction, QActionGroup
-from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
+from PySide6.QtGui import QIcon, QAction, QActionGroup, QColor, QPixmap
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QColorDialog
 from kreolib import (KreoMouse, KreoError, LIGHT_MODES, NUM_STAGES,
-                     POLL_INTERVAL, load_table)
+                     POLL_INTERVAL, load_table, load_colors)
 
 LOW_BATTERY = 20
+
+
+def swatch(hexcolor):
+    pix = QPixmap(16, 16)
+    pix.fill(QColor("#" + hexcolor))
+    return QIcon(pix)
 
 
 class Bridge(QObject):
@@ -34,6 +40,16 @@ class KreoTray:
         self.light_acts = self.group(menu, "Lighting",
             [(name, name.replace("-", " ").title()) for name in LIGHT_MODES],
             lambda k: self.do(self.m.set_light, k))
+
+        colour_menu = menu.addMenu("Stage colours")
+        self.colour_acts = {}
+        for i in range(1, NUM_STAGES + 1):
+            a = QAction(f"Stage {i}…", colour_menu)
+            a.triggered.connect(lambda checked=False, s=i: self.pick_colour(s))
+            colour_menu.addAction(a)
+            self.colour_acts[i] = a
+        self.refresh_colours()
+
         menu.addSeparator()
         menu.addAction("Quit", self.quit)
         self.menu = menu                   # keep a reference alive
@@ -57,11 +73,30 @@ class KreoTray:
             acts[key] = a
         return acts
 
-    def do(self, fn, arg):
+    def refresh_colours(self):
+        c = load_colors()
+        for i in range(1, NUM_STAGES + 1):
+            icon = swatch(c[i - 1])
+            self.colour_acts[i].setIcon(icon)
+            self.colour_acts[i].setText(f"Stage {i}: #{c[i - 1]}")
+            self.stage_acts[i].setIcon(icon)
+
+    def pick_colour(self, stage):
+        current = QColor("#" + load_colors()[stage - 1])
+        chosen = QColorDialog.getColor(current, None, f"Kreo: stage {stage} colour")
+        if chosen.isValid():
+            hexcolor = chosen.name()[1:]   # '#7b83ff' -> '7b83ff'
+            if self.do(self.m.set_stage_color, stage, hexcolor):
+                self.refresh_colours()
+                self.notify(f"Stage {stage} colour", f"#{hexcolor}")
+
+    def do(self, fn, *args):
         try:
-            fn(arg)
+            fn(*args)
+            return True
         except (KreoError, ValueError) as e:
             self.notify("Kreo", str(e), QSystemTrayIcon.Warning)
+            return False
 
     def notify(self, title, body, icon=QSystemTrayIcon.Information):
         self.tray.showMessage(title, body, icon, 3000)
