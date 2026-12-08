@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# kreo-linux installer: installs to ~/.local (only the udev rule needs sudo)
+set -euo pipefail
+SRC="$(cd "$(dirname "$0")" && pwd)"
+APP="$HOME/.local/share/kreo-linux"
+BIN="$HOME/.local/bin"
+DESKTOP="$HOME/.local/share/applications/kreo-tray.desktop"
+
+mkdir -p "$APP" "$BIN" "$(dirname "$DESKTOP")" "$HOME/.config/autostart"
+cp "$SRC"/kreolib.py "$SRC"/kreo.py "$SRC"/kreo-tray.py "$SRC"/kreo-mon.py "$APP"/
+chmod +x "$APP"/kreo.py "$APP"/kreo-tray.py "$APP"/kreo-mon.py
+ln -sf "$APP/kreo.py" "$BIN/kreo"
+ln -sf "$APP/kreo-tray.py" "$BIN/kreo-tray"
+
+cat > "$DESKTOP" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Kreo Control
+Comment=Kreo Hawk Pro mouse settings
+Exec=$BIN/kreo-tray
+Icon=input-mouse
+Categories=Settings;HardwareSettings;
+EOF
+cp "$DESKTOP" "$HOME/.config/autostart/"
+
+if [ ! -f /etc/udev/rules.d/70-kreo.rules ]; then
+  echo "Installing udev rule (needs sudo)..."
+  echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="04f3", ATTRS{idProduct}=="026f", TAG+="uaccess"' \
+    | sudo tee /etc/udev/rules.d/70-kreo.rules >/dev/null
+  sudo udevadm control --reload-rules
+  echo "Replug the dongle once."
+fi
+
+python3 -c "import PySide6" 2>/dev/null || echo "⚠️  PySide6 missing: sudo pacman -S pyside6"
+case ":$PATH:" in *":$BIN:"*) ;; *) echo "⚠️  $BIN is not in your PATH" ;; esac
+echo "✅ Installed. Open 'Kreo Control' from your app menu, or run: kreo-tray"
