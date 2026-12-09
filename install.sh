@@ -7,8 +7,12 @@ BIN="$HOME/.local/bin"
 DESKTOP="$HOME/.local/share/applications/kreo-tray.desktop"
 
 mkdir -p "$APP" "$BIN" "$(dirname "$DESKTOP")" "$HOME/.config/autostart"
-cp "$SRC"/kreolib.py "$SRC"/kreo.py "$SRC"/kreo-tray.py "$SRC"/kreo-mon.py "$APP"/
-chmod +x "$APP"/kreo.py "$APP"/kreo-tray.py "$APP"/kreo-mon.py
+cp "$SRC"/kreolib.py "$SRC"/kreo.py "$SRC"/kreo-tray.py "$APP"/
+chmod +x "$APP"/kreo.py "$APP"/kreo-tray.py
+if [ -f "$SRC/kreo-mon.py" ]; then     # optional terminal monitor, for testing
+  cp "$SRC/kreo-mon.py" "$APP"/ && chmod +x "$APP/kreo-mon.py"
+  ln -sf "$APP/kreo-mon.py" "$BIN/kreo-mon"
+fi
 ln -sf "$APP/kreo.py" "$BIN/kreo"
 ln -sf "$APP/kreo-tray.py" "$BIN/kreo-tray"
 

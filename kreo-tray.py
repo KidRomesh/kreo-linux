@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
-"""kreo-tray v0.3 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)
-   v0.3: hotplug. Starts without the dongle, survives unplug/replug."""
+"""kreo-tray v0.4 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)
+   v0.3: hotplug. Starts without the dongle, survives unplug/replug.
+   v0.4: Sensor menu (angle snap, motion sync, ripple, lift-off distance, sleep).
+   v0.4.1: changes made with the kreo CLI show up in the tray too: the saved
+           settings files are checked every second and the menus refresh
+           when one changes (KDE's tray menu doesn't reliably say when it opens).
+   v0.4.2: CLI sensor and colour changes also pop up a notification. (DPI,
+           polling and lighting already do, via the mouse's status report.)"""
 import os, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Signal, QTimer
 from PySide6.QtGui import QIcon, QAction, QActionGroup, QColor, QPixmap
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QColorDialog
 from kreolib import (KreoMouse, KreoError, LIGHT_MODES, NUM_STAGES,
-                     POLL_INTERVAL, load_table, load_colors)
+                     POLL_INTERVAL, LOD_MM, SLEEP_MINUTES, CONFIG, COLORS_CONFIG,
+                     SENSOR_CONFIG, load_table, load_colors, load_sensor)
+
+SENSOR_LABELS = [("angle_snap", "Angle snap"), ("motion_sync", "Motion sync"),
+                 ("ripple", "Ripple control")]
 
 LOW_BATTERY = 20
 RETRY_SECONDS = 2
@@ -61,9 +71,30 @@ class KreoTray:
             self.colour_acts[i] = a
         self.refresh_colours()
 
+        sensor_menu = menu.addMenu("Sensor")
+        self.sensor_acts = {}
+        for key, label in SENSOR_LABELS:
+            a = QAction(label, sensor_menu, checkable=True)
+            a.triggered.connect(lambda checked, k=key: self.toggle_sensor(k, checked))
+            sensor_menu.addAction(a)
+            self.sensor_acts[key] = a
+        sensor_menu.addSeparator()
+        self.lod_acts = self.group(sensor_menu, "Lift-off distance",
+            [(mm, f"{mm} mm") for mm in LOD_MM],
+            lambda k: self.sensor_do("set_lod", k))
+        self.sleep_acts = self.group(sensor_menu, "Sleep timer",
+            [(mins, f"{mins} min") for mins in SLEEP_MINUTES],
+            lambda k: self.sensor_do("set_sleep", k))
+        self.refresh_sensor()
+
         menu.addSeparator()
         menu.addAction("Quit", self.quit)
+        menu.aboutToShow.connect(self.refresh_all)
         self.menu = menu                   # keep a reference alive
+        self.stamps = self.config_stamps()
+        self.watch = QTimer()
+        self.watch.timeout.connect(self.check_configs)
+        self.watch.start(1000)
         self.tray.setContextMenu(menu)
         self.tray.show()
 
@@ -101,10 +132,66 @@ class KreoTray:
         if chosen.isValid():
             hexcolor = chosen.name()[1:]
             if self.do("set_stage_color", stage, hexcolor):
+                self.stamps = self.config_stamps()   # our own change: no echo
                 self.refresh_colours()
                 self.notify(f"Stage {stage} colour", f"#{hexcolor}")
 
-    def do(self, method, *args):
+    @staticmethod
+    def config_stamps():
+        stamps = []
+        for path in (CONFIG, COLORS_CONFIG, SENSOR_CONFIG):
+            try:
+                stamps.append(os.stat(path).st_mtime_ns)
+            except OSError:
+                stamps.append(None)
+        return stamps
+
+    def check_configs(self):
+        """Someone else (the kreo CLI) saved new settings: refresh and tell."""
+        stamps = self.config_stamps()
+        if stamps == self.stamps:
+            return
+        old, self.stamps = self.stamps, stamps
+        self.refresh_all()
+        if stamps[1] != old[1]:
+            self.notify("Kreo stage colours", "Updated from the command line")
+        if stamps[2] != old[2]:
+            self.notify_sensor()
+
+    def refresh_all(self):
+        """The CLI can change dpi.json / colors.json / sensor.json behind our back."""
+        t = load_table()
+        for i in range(1, NUM_STAGES + 1):
+            self.stage_acts[i].setText(f"Stage {i}: {t[i - 1]} DPI")
+        self.refresh_colours()
+        self.refresh_sensor()
+
+    def refresh_sensor(self):
+        """Menu checks always mirror sensor.json, which only changes on an ACK."""
+        s = load_sensor()
+        for key, a in self.sensor_acts.items():
+            a.setChecked(bool(s[key]))
+        for acts, key in ((self.lod_acts, s["lod"]), (self.sleep_acts, s["sleep"])):
+            if key in acts:
+                acts[key].setChecked(True)
+
+    def toggle_sensor(self, key, checked):
+        self.sensor_do("set_sensor", **{key: checked})
+
+    def sensor_do(self, method, *args, **kwargs):
+        if self.do(method, *args, **kwargs):
+            self.stamps = self.config_stamps()       # our own change: no echo
+            self.notify_sensor()
+        self.refresh_sensor()              # undo the tick if the mouse said no
+
+    def notify_sensor(self):
+        s = load_sensor()
+        onoff = lambda v: "on" if v else "off"
+        self.notify("Kreo sensor",
+                    f"Snap {onoff(s['angle_snap'])} · Sync {onoff(s['motion_sync'])} · "
+                    f"Ripple {onoff(s['ripple'])}\nLOD {s['lod']} mm · Sleep {s['sleep']} min")
+
+    def do(self, method, *args, **kwargs):
         with self.lock:
             m = self.m
         if m is None:
@@ -112,7 +199,7 @@ class KreoTray:
                         QSystemTrayIcon.Warning)
             return False
         try:
-            getattr(m, method)(*args)
+            getattr(m, method)(*args, **kwargs)
             return True
         except (KreoError, ValueError, OSError) as e:
             self.notify("Kreo", str(e), QSystemTrayIcon.Warning)

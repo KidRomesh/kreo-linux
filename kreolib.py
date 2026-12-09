@@ -1,4 +1,4 @@
-"""kreolib - control library for the Kreo Hawk Pro (2.4GHz dongle)
+"""kreolib v0.9 - control library for the Kreo Hawk Pro (2.4GHz dongle)
    protocol: 'yuandaxin' V3, feature report 0x06
    packet:   [06][cmd][seq][flag][checksum][payload...] padded to 32 bytes
    checksum: sum of every byte except the checksum itself, & 0xFF
@@ -11,6 +11,7 @@ VID_PID = "000004F3:0000026F"
 CONFIG_DESC_SIZE = 131
 REPORT_CMD, REPORT_STATUS, REPORT_INFO = 0x06, 0x04, 0x05
 CMD_DPI, CMD_COLORS, CMD_POLLING, CMD_LIGHT = 0x02, 0x03, 0x04, 0x06
+CMD_LOD, CMD_SLEEP, CMD_SENSOR = 0x05, 0x07, 0x08
 
 POLL_INTERVAL = {1000: 0x01, 500: 0x02, 250: 0x04, 125: 0x08}
 NUM_STAGES = 6
@@ -25,6 +26,13 @@ CONFIG = os.path.expanduser("~/.config/kreo/dpi.json")
 COLORS_CONFIG = os.path.expanduser("~/.config/kreo/colors.json")
 DEFAULT_COLORS = ["ff0000", "0000ff", "00ff00", "ff8000",
                   "00ffff", "ff00ff", "ffffff", "ffffff"]
+SENSOR_CONFIG = os.path.expanduser("~/.config/kreo/sensor.json")
+SENSOR_FLAGS = ["angle_snap", "motion_sync", "ripple"]   # byte order of cmd 0x08
+LOD_MM = (1, 2)
+SLEEP_TAIL = [0x01, 0x00]          # unknown, constant in every capture
+SLEEP_MINUTES = (1, 2, 3, 5, 10, 15, 30)   # Kontrol's dropdown (1, 2, 15 verified)
+DEFAULT_SENSOR = {"angle_snap": False, "motion_sync": True, "ripple": False,
+                  "lod": 1, "sleep": 1}
 
 Status = namedtuple("Status", "stage polling_hz battery light_mode")
 
@@ -68,6 +76,22 @@ def load_table():  return _load_json(CONFIG, 7, DEFAULT_TABLE)
 def save_table(t): _save_json(CONFIG, t)
 def load_colors():  return _load_json(COLORS_CONFIG, 8, DEFAULT_COLORS)
 def save_colors(c): _save_json(COLORS_CONFIG, c)
+
+
+def load_sensor():
+    """Sensor settings can't be read back from the mouse, so we remember them."""
+    s = dict(DEFAULT_SENSOR)
+    try:
+        with open(SENSOR_CONFIG) as f:
+            v = json.load(f)
+        if isinstance(v, dict):
+            s.update({k: v[k] for k in DEFAULT_SENSOR if k in v})
+    except (OSError, ValueError):
+        pass
+    return s
+
+
+def save_sensor(s): _save_json(SENSOR_CONFIG, s)
 
 
 def _ioc(nr, size):
@@ -211,6 +235,36 @@ class KreoMouse:
         payload += [0xFF] * 3
         self._send(CMD_COLORS, payload, pad=0xFF, length=0x01)
         save_colors(c)
+
+    def set_sensor(self, angle_snap=None, motion_sync=None, ripple=None):
+        """cmd 0x08: [angle snap][motion sync][ripple], 00/01 each.
+           The mouse always gets all three, so unchanged ones come from sensor.json."""
+        s = load_sensor()
+        for key, val in (("angle_snap", angle_snap), ("motion_sync", motion_sync),
+                         ("ripple", ripple)):
+            if val is not None:
+                s[key] = bool(val)
+        payload = [1 if s[k] else 0 for k in SENSOR_FLAGS]
+        self._send(CMD_SENSOR, payload, pad=0xFF, length=0x01)
+        save_sensor(s)
+
+    def set_lod(self, mm):
+        """cmd 0x05: lift-off distance, 01 = 1mm, 02 = 2mm."""
+        if mm not in LOD_MM:
+            raise ValueError("lift-off distance must be 1 or 2 (mm)")
+        self._send(CMD_LOD, [mm], pad=0xFF, length=0x01)
+        s = load_sensor()
+        s["lod"] = mm
+        save_sensor(s)
+
+    def set_sleep(self, minutes):
+        """cmd 0x07: [minutes][01][00]."""
+        if minutes not in SLEEP_MINUTES:
+            raise ValueError(f"sleep must be one of {', '.join(map(str, SLEEP_MINUTES))} (minutes)")
+        self._send(CMD_SLEEP, [minutes] + SLEEP_TAIL, pad=0xFF, length=0x01)
+        s = load_sensor()
+        s["sleep"] = minutes
+        save_sensor(s)
 
     def read_status(self, timeout=None):
         """Wait for the next status report from the mouse.

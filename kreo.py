@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
-"""kreo v0.8 - CLI for Kreo Hawk Pro (2.4GHz dongle), built on kreolib"""
+"""kreo v0.9 - CLI for Kreo Hawk Pro (2.4GHz dongle), built on kreolib"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from kreolib import KreoMouse, KreoError, LIGHT_MODES, NUM_STAGES, load_table, load_colors
+from kreolib import (KreoMouse, KreoError, LIGHT_MODES, NUM_STAGES, SLEEP_MINUTES,
+                     load_table, load_colors, load_sensor)
+
+SENSOR_NAMES = {"angle-snap": "angle_snap", "motion-sync": "motion_sync",
+                "ripple": "ripple"}
 
 USAGE = """usage: kreo polling {1000|500|250|125}
        kreo stage {1-6}
        kreo dpi {1-6} {100-12000, step 100}
        kreo color {1-6} HEX           (e.g. kreo color 4 7b83ff)
        kreo table
+       kreo sensor                    (show sensor settings)
+       kreo sensor {angle-snap|motion-sync|ripple} {on|off}
+       kreo lod {1|2}                 (lift-off distance in mm)
+       kreo sleep {""" + "|".join(map(str, SLEEP_MINUTES)) + """}  (minutes)
        kreo status
        kreo light MODE [brightness 1-4] [speed 1-3] [fwd|rev]
          MODE: """ + ", ".join(LIGHT_MODES)
@@ -30,6 +38,14 @@ def main():
         t, c = load_table(), load_colors()
         for i in range(NUM_STAGES):
             print(f"stage {i + 1}: {t[i]} DPI  #{c[i]}")
+        return
+
+    if cmd == "sensor" and not args:
+        s = load_sensor()
+        onoff = lambda v: "on" if v else "off"
+        print(f"angle snap: {onoff(s['angle_snap'])} | motion sync: {onoff(s['motion_sync'])} | "
+              f"ripple: {onoff(s['ripple'])} | LOD: {s['lod']}mm | sleep: {s['sleep']} min")
+        print("(saved by kreo; the mouse can't report these back)")
         return
 
     try:
@@ -59,6 +75,19 @@ def main():
                     raise ValueError("direction must be fwd or rev")
                 m.set_light(mode, bri, spd, dirn == "rev")
                 print(f"✅ Light: {mode}, brightness {bri}, speed {spd}, {dirn}")
+            elif cmd == "sensor" and len(args) == 2:
+                if args[0] not in SENSOR_NAMES or args[1] not in ("on", "off"):
+                    raise ValueError("usage: kreo sensor {angle-snap|motion-sync|ripple} {on|off}")
+                m.set_sensor(**{SENSOR_NAMES[args[0]]: args[1] == "on"})
+                print(f"✅ {args[0]} {args[1]}")
+            elif cmd == "lod" and len(args) == 1:
+                mm = num(args[0])
+                m.set_lod(mm)
+                print(f"✅ Lift-off distance {mm}mm")
+            elif cmd == "sleep" and len(args) == 1:
+                mins = num(args[0])
+                m.set_sleep(mins)
+                print(f"✅ Sleep after {mins} min")
             elif cmd == "status" and not args:
                 print(f"Kreo Hawk Pro on {m.path} | firmware/ID: {m.info()}")
                 print("Waiting for a status report... (press the DPI button)")
