@@ -10,11 +10,17 @@ import os, re, struct, sys, time
 
 
 def find_event():
+    """The mouse's event device, preferring the cable (026e) over the dongle."""
+    found = {}
     for b in open("/proc/bus/input/devices").read().split("\n\n"):
         if "Vendor=04f3" in b and "mouse" in b:
             m = re.search(r"(event\d+)", b)
-            if m:
-                return "/dev/input/" + m.group(1)
+            p = re.search(r"Product=(\w+)", b)
+            if m and p:
+                found.setdefault(p.group(1).lower(), "/dev/input/" + m.group(1))
+    for pid in ("026e", "026f"):
+        if pid in found:
+            return found[pid]
     sys.exit("Kreo mouse event device not found")
 
 

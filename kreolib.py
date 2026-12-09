@@ -1,4 +1,4 @@
-"""kreolib v0.9 - control library for the Kreo Hawk Pro (2.4GHz dongle)
+"""kreolib v0.10 - control library for the Kreo Hawk Pro (2.4GHz dongle + USB cable)
    protocol: 'yuandaxin' V3, feature report 0x06
    packet:   [06][cmd][seq][flag][checksum][payload...] padded to 32 bytes
    checksum: sum of every byte except the checksum itself, & 0xFF
@@ -7,8 +7,10 @@
 import fcntl, glob, json, os, select, time
 from collections import namedtuple
 
-VID_PID = "000004F3:0000026F"
-CONFIG_DESC_SIZE = 131
+VID_PID = "000004F3:0000026F"     # the dongle (kept for old scripts)
+VENDOR = "000004F3"
+MODES = {"0000026E": "wired", "0000026F": "2.4GHz"}   # in order of preference
+CONFIG_DESC_SIZE = 131             # dongle only; the wired one is 189 bytes
 REPORT_CMD, REPORT_STATUS, REPORT_INFO = 0x06, 0x04, 0x05
 CMD_DPI, CMD_COLORS, CMD_POLLING, CMD_LIGHT = 0x02, 0x03, 0x04, 0x06
 CMD_LOD, CMD_SLEEP, CMD_SENSOR = 0x05, 0x07, 0x08
@@ -34,7 +36,10 @@ SLEEP_MINUTES = (1, 2, 3, 5, 10, 15, 30)   # Kontrol's dropdown (1, 2, 15 verifi
 DEFAULT_SENSOR = {"angle_snap": False, "motion_sync": True, "ripple": False,
                   "lod": 1, "sleep": 1}
 
-Status = namedtuple("Status", "stage polling_hz battery light_mode")
+# online:   byte 1. The dongle keeps reporting while the mouse is away
+#           (on the cable, asleep, off) and then sends 00 with stale values.
+# charging: byte 5. 01 seen on the cable while charging, 00 on the dongle.
+Status = namedtuple("Status", "stage polling_hz battery light_mode online charging")
 
 
 class KreoError(Exception): pass
@@ -42,17 +47,47 @@ class NotFound(KreoError): pass
 class NoAck(KreoError): pass
 
 
-def find_config_hidraw():
-    """Find the dongle's config interface (the one with the 131-byte descriptor)."""
+def _declares_feature(desc, wanted):
+    """True if a HID report descriptor declares feature report `wanted`."""
+    rid, i = 0, 0
+    while i < len(desc):
+        b = desc[i]
+        if b == 0xFE:                              # long item
+            i += 3 + (desc[i + 1] if i + 1 < len(desc) else 0)
+            continue
+        size = (0, 1, 2, 4)[b & 3]
+        data = int.from_bytes(desc[i + 1:i + 1 + size], "little")
+        kind, tag = (b >> 2) & 3, b >> 4
+        if kind == 1 and tag == 8:                 # Report ID
+            rid = data
+        elif kind == 0 and tag == 11 and rid == wanted:   # Feature
+            return True
+        i += 1 + size
+    return False
+
+
+def find_devices():
+    """All Kreo config interfaces as [(path, mode)], cable first.
+       The config interface is the one declaring feature report 0x06."""
+    found = []
     for ue in sorted(glob.glob("/sys/class/hidraw/hidraw*/device/uevent")):
         with open(ue) as f:
-            if VID_PID not in f.read():
-                continue
-        base = os.path.dirname(ue)
-        with open(os.path.join(base, "report_descriptor"), "rb") as f:
-            if len(f.read()) == CONFIG_DESC_SIZE:
-                return "/dev/" + ue.split("/")[4]
-    return None
+            text = f.read()
+        hid = next((l.split("=", 1)[1] for l in text.splitlines()
+                    if l.startswith("HID_ID=")), "").upper().split(":")
+        if len(hid) != 3 or hid[1] != VENDOR or hid[2] not in MODES:
+            continue
+        with open(os.path.join(os.path.dirname(ue), "report_descriptor"), "rb") as f:
+            if _declares_feature(f.read(), REPORT_CMD):
+                found.append(("/dev/" + ue.split("/")[4], MODES[hid[2]]))
+    order = list(MODES.values())
+    return sorted(found, key=lambda d: order.index(d[1]))
+
+
+def find_config_hidraw():
+    """Path of the preferred config interface: the cable if plugged in, else the dongle."""
+    d = find_devices()
+    return d[0][0] if d else None
 
 
 def _load_json(path, length, default):
@@ -119,14 +154,18 @@ class KreoMouse:
     """
 
     def __init__(self, path=None, verbose=False):
-        self.path = path or find_config_hidraw()
-        if not self.path:
-            raise NotFound("Kreo dongle not found. Is it plugged in?")
+        devices = find_devices()
+        if path is None and devices:
+            path = devices[0][0]
+        if not path:
+            raise NotFound("Kreo mouse not found. Is the dongle or the cable plugged in?")
+        self.path = path
+        self.mode = dict(devices).get(path, "unknown")
         try:
             self.fd = os.open(self.path, os.O_RDWR)
         except PermissionError:
-            raise KreoError(f"No permission for {self.path}. "
-                            "Is the udev rule installed? (replug the dongle)")
+            raise KreoError(f"No permission for {self.path} ({self.mode}). "
+                            "Is the udev rule installed? (run install.sh, then replug)")
         self.verbose = verbose
         self._seq = int(time.time() * 10) & 0xFF
 
@@ -268,8 +307,8 @@ class KreoMouse:
 
     def read_status(self, timeout=None):
         """Wait for the next status report from the mouse.
-           Returns Status(stage 1-6, polling_hz, battery %, light_mode),
-           or None on timeout."""
+           Returns Status(stage 1-6, polling_hz, battery %, light_mode,
+           online, charging), or None on timeout."""
         end = None if timeout is None else time.time() + timeout
         while True:
             left = None if end is None else max(0.0, end - time.time())
@@ -282,4 +321,6 @@ class KreoMouse:
                 return Status(stage=pkt[2] + 1,
                               polling_hz=1000 // iv if iv else 0,
                               battery=pkt[4],
-                              light_mode=LIGHT_MODES[lm] if lm < len(LIGHT_MODES) else lm)
+                              light_mode=LIGHT_MODES[lm] if lm < len(LIGHT_MODES) else lm,
+                              online=pkt[1] == 0x01,
+                              charging=pkt[5] == 0x01)

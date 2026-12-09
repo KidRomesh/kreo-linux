@@ -27,12 +27,16 @@ Categories=Settings;HardwareSettings;
 EOF
 cp "$DESKTOP" "$HOME/.config/autostart/"
 
-if [ ! -f /etc/udev/rules.d/70-kreo.rules ]; then
-  echo "Installing udev rule (needs sudo)..."
-  echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="04f3", ATTRS{idProduct}=="026f", TAG+="uaccess"' \
-    | sudo tee /etc/udev/rules.d/70-kreo.rules >/dev/null
+RULES=/etc/udev/rules.d/70-kreo.rules
+if ! grep -qs 026e "$RULES"; then
+  echo "Installing udev rule for the dongle and the cable (needs sudo)..."
+  printf '%s\n' \
+    'KERNEL=="hidraw*", ATTRS{idVendor}=="04f3", ATTRS{idProduct}=="026f", TAG+="uaccess"' \
+    'KERNEL=="hidraw*", ATTRS{idVendor}=="04f3", ATTRS{idProduct}=="026e", TAG+="uaccess"' \
+    | sudo tee "$RULES" >/dev/null
   sudo udevadm control --reload-rules
-  echo "Replug the dongle once."
+  sudo udevadm trigger --subsystem-match=hidraw
+  echo "udev rule updated (no replug needed, but replug if the tray can't open the mouse)."
 fi
 
 python3 -c "import PySide6" 2>/dev/null || echo "⚠️  PySide6 missing: sudo pacman -S pyside6"

@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""kreo-tray v0.4 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)
+"""kreo-tray v0.5 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)
    v0.3: hotplug. Starts without the dongle, survives unplug/replug.
    v0.4: Sensor menu (angle snap, motion sync, ripple, lift-off distance, sleep).
    v0.4.1: changes made with the kreo CLI show up in the tray too: the saved
            settings files are checked every second and the menus refresh
            when one changes (KDE's tray menu doesn't reliably say when it opens).
    v0.4.2: CLI sensor and colour changes also pop up a notification. (DPI,
-           polling and lighting already do, via the mouse's status report.)"""
+           polling and lighting already do, via the mouse's status report.)
+   v0.5:   USB cable support. The cable always wins over the dongle: plug it in
+           and the tray switches to it (and back when you unplug it). Charging
+           shows an animated battery badge and a notification. When the dongle
+           can't reach the mouse, the icon greys out."""
 import os, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from PySide6.QtCore import QObject, Signal, QTimer
-from PySide6.QtGui import QIcon, QAction, QActionGroup, QColor, QPixmap
+from PySide6.QtCore import QObject, Signal, QTimer, QPointF, Qt
+from PySide6.QtGui import (QIcon, QAction, QActionGroup, QColor, QPixmap, QPainter,
+                           QPen, QPolygonF)
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QColorDialog
-from kreolib import (KreoMouse, KreoError, LIGHT_MODES, NUM_STAGES,
+from kreolib import (KreoMouse, KreoError, LIGHT_MODES, NUM_STAGES, find_devices,
                      POLL_INTERVAL, LOD_MM, SLEEP_MINUTES, CONFIG, COLORS_CONFIG,
                      SENSOR_CONFIG, load_table, load_colors, load_sensor)
 
@@ -21,6 +26,48 @@ SENSOR_LABELS = [("angle_snap", "Angle snap"), ("motion_sync", "Motion sync"),
 
 LOW_BATTERY = 20
 RETRY_SECONDS = 2
+ACCENT = "#7b83ff"                   # moonlight periwinkle
+MODE_LABELS = {"wired": "Wired (USB cable)", "2.4GHz": "2.4GHz dongle"}
+
+
+class SwitchDevice(Exception):
+    """A better connection appeared (the cable was plugged in)."""
+
+
+def best_path():
+    """Cable first, then dongle: the first config interface we're allowed to open."""
+    for path, mode in find_devices():
+        if os.access(path, os.R_OK | os.W_OK):
+            return path
+    return None
+
+
+def charging_frames(base):
+    """Mouse icon + a battery badge filling up, in five frames."""
+    frames = []
+    for level in (0.2, 0.4, 0.6, 0.8, 1.0):
+        pix = base.pixmap(64, 64)
+        if pix.isNull():
+            pix = QPixmap(64, 64)
+            pix.fill(Qt.transparent)
+        pix = pix.copy()
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.Antialiasing)
+        x, y, w, h = 26, 38, 32, 20
+        p.setPen(QPen(QColor("white"), 2))
+        p.setBrush(QColor(0, 0, 0, 190))
+        p.drawRoundedRect(x, y, w, h, 4, 4)
+        p.fillRect(x + w + 1, y + 6, 3, h - 12, QColor("white"))
+        p.fillRect(x + 3, y + 3, int((w - 6) * level), h - 6, QColor(ACCENT))
+        bolt = QPolygonF([QPointF(x + w * 0.58, y + 1), QPointF(x + w * 0.32, y + h * 0.56),
+                          QPointF(x + w * 0.49, y + h * 0.56), QPointF(x + w * 0.40, y + h - 1),
+                          QPointF(x + w * 0.70, y + h * 0.42), QPointF(x + w * 0.53, y + h * 0.42)])
+        p.setPen(QPen(QColor(0, 0, 0, 200), 1))
+        p.setBrush(QColor("#ffd54a"))
+        p.drawPolygon(bolt)
+        p.end()
+        frames.append(QIcon(pix))
+    return frames
 
 
 def swatch(hexcolor):
@@ -31,7 +78,7 @@ def swatch(hexcolor):
 
 class Bridge(QObject):
     status = Signal(object)          # Status from the worker thread
-    connected = Signal(str)          # device path
+    connected = Signal(str, str)     # device path, mode
     disconnected = Signal()
 
 
@@ -43,10 +90,18 @@ class KreoTray:
         self.running = True
         self.last = None
         self.ever_connected = False
+        self.mode = None                   # "wired" / "2.4GHz" while connected
+        self.last_mode = None
+        self.charging = None
+        self.away = False                  # dongle says the mouse isn't there
 
         base = QIcon.fromTheme("input-mouse")
         self.icon_on = base
         self.icon_off = QIcon(base.pixmap(64, 64, QIcon.Mode.Disabled))
+        self.frames = charging_frames(base)
+        self.frame = 0
+        self.anim = QTimer()
+        self.anim.timeout.connect(self.next_frame)
         self.tray = QSystemTrayIcon(self.icon_off)
         self.tray.setToolTip("Kreo Hawk Pro\nWaiting for dongle…")
 
@@ -195,7 +250,7 @@ class KreoTray:
         with self.lock:
             m = self.m
         if m is None:
-            self.notify("Kreo", "Mouse not connected: plug in the dongle",
+            self.notify("Kreo", "Mouse not connected: plug in the dongle or the cable",
                         QSystemTrayIcon.Warning)
             return False
         try:
@@ -208,62 +263,129 @@ class KreoTray:
     def notify(self, title, body, icon=QSystemTrayIcon.Information):
         self.tray.showMessage(title, body, icon, 3000)
 
-    # ---------- background worker: connect, listen, reconnect ----------
+    # ---------- background worker: connect, listen, switch, reconnect ----------
     def worker(self):
         while self.running:
+            path = best_path()
             try:
-                m = KreoMouse()
-            except KreoError:              # not plugged in / no permission yet
+                m = KreoMouse(path) if path else None
+            except KreoError:
+                m = None
+            if m is None:                  # nothing plugged in / no permission yet
                 time.sleep(RETRY_SECONDS)
                 continue
             with self.lock:
                 self.m = m
-            self.bridge.connected.emit(m.path)
+            self.bridge.connected.emit(m.path, m.mode)
             try:
+                next_check = time.time() + RETRY_SECONDS
                 while self.running:
                     s = m.read_status(timeout=RETRY_SECONDS)
                     if s:
                         self.bridge.status.emit(s)
                     elif not os.path.exists(m.path):
                         raise OSError("device node vanished")
-            except OSError:
-                pass                       # unplugged
+                    if time.time() >= next_check:
+                        next_check = time.time() + RETRY_SECONDS
+                        best = best_path()
+                        if best and best != m.path:
+                            raise SwitchDevice()
+            except (OSError, SwitchDevice):
+                pass                       # unplugged, or the cable showed up
             with self.lock:
                 self.m = None
             try:
                 m.close()
             except OSError:
                 pass
-            if self.running:
+            if not self.running:
+                break
+            if best_path():                # another connection is ready: switch quietly
+                time.sleep(0.3)
+            else:
                 self.bridge.disconnected.emit()
                 time.sleep(RETRY_SECONDS)
 
+    # ---------- charging animation ----------
+    def next_frame(self):
+        self.frame = (self.frame + 1) % len(self.frames)
+        self.tray.setIcon(self.frames[self.frame])
+
+    def set_charging(self, on):
+        if on and not self.anim.isActive():
+            self.frame = 0
+            self.tray.setIcon(self.frames[0])
+            self.anim.start(450)
+        elif not on and self.anim.isActive():
+            self.anim.stop()
+            self.tray.setIcon(self.icon_off if self.away else self.icon_on)
+
     # ---------- GUI-thread handlers ----------
-    def on_connected(self, path):
+    def on_connected(self, path, mode):
+        self.mode = mode
+        self.away = False
+        self.charging = None
+        self.set_charging(False)
         self.tray.setIcon(self.icon_on)
-        self.tray.setToolTip("Kreo Hawk Pro\nConnected: press the DPI button for status")
-        if self.ever_connected:
-            self.notify("Kreo reconnected", path)
+        self.tray.setToolTip(f"Kreo Hawk Pro · {MODE_LABELS.get(mode, mode)}\n"
+                             "Connected: press the DPI button for status")
+        if self.ever_connected and mode != self.last_mode:
+            self.notify(f"Kreo: {MODE_LABELS.get(mode, mode)}",
+                        "Switched to the cable; the dongle is ignored while it's plugged in"
+                        if mode == "wired" else "Back on the dongle")
+        elif self.ever_connected:
+            self.notify("Kreo reconnected", MODE_LABELS.get(mode, mode))
         self.ever_connected = True
+        self.last_mode = mode
         self.last = None
 
     def on_disconnected(self):
+        self.mode = None
+        self.charging = None
+        self.set_charging(False)
         self.tray.setIcon(self.icon_off)
-        self.tray.setToolTip("Kreo Hawk Pro\nDongle disconnected: waiting…")
-        self.notify("Kreo dongle disconnected", "Plug it back in; I'll reconnect automatically",
+        self.tray.setToolTip("Kreo Hawk Pro\nDisconnected: plug in the dongle or the cable")
+        self.notify("Kreo disconnected", "Plug in the dongle or the cable; I'll reconnect automatically",
                     QSystemTrayIcon.Warning)
         self.last = None
 
     def on_status(self, s):
         if s == self.last:
             return
+        label = MODE_LABELS.get(self.mode, self.mode or "?")
+        if not s.online:                   # the dongle is talking, the mouse isn't
+            if not self.away:
+                self.away = True
+                self.set_charging(False)
+                self.tray.setIcon(self.icon_off)
+                self.tray.setToolTip(f"Kreo Hawk Pro · {label}\n"
+                                     "Mouse not reachable (asleep, switched off or out of range)")
+            self.last = None               # don't compare against stale values
+            return
+        if self.away:
+            self.away = False
+            if not self.anim.isActive():
+                self.tray.setIcon(self.icon_on)
+
         dpi = load_table()[s.stage - 1] if 1 <= s.stage <= NUM_STAGES else "?"
-        self.tray.setToolTip(f"Kreo Hawk Pro\n{dpi} DPI (stage {s.stage}) · {s.polling_hz} Hz\n"
-                             f"Battery {s.battery}% · Light: {s.light_mode}")
+        self.tray.setToolTip(f"Kreo Hawk Pro · {label}\n{dpi} DPI (stage {s.stage}) · {s.polling_hz} Hz\n"
+                             f"Battery {s.battery}%{' · charging ⚡' if s.charging else ''}"
+                             f" · Light: {s.light_mode}")
         for acts, key in ((self.stage_acts, s.stage), (self.poll_acts, s.polling_hz),
                           (self.light_acts, s.light_mode)):
             if key in acts:
                 acts[key].setChecked(True)
+
+        if s.charging != self.charging:
+            self.set_charging(s.charging)
+            if s.charging:
+                self.notify("Kreo charging ⚡",
+                            f"{label} · Battery {s.battery}% · {dpi} DPI · {s.polling_hz} Hz")
+            elif self.charging:            # was charging, now isn't
+                self.notify("Kreo fully charged" if s.battery >= 100 else "Kreo charging stopped",
+                            f"{label} · Battery {s.battery}%")
+            self.charging = s.charging
+
         if self.last:
             if s.stage != self.last.stage:
                 self.notify(f"{dpi} DPI (stage {s.stage})", f"Battery {s.battery}%")
@@ -271,13 +393,14 @@ class KreoTray:
                 self.notify(f"Polling {s.polling_hz} Hz", f"Battery {s.battery}%")
             elif s.light_mode != self.last.light_mode:
                 self.notify(f"Light: {s.light_mode}", f"Battery {s.battery}%")
-            if self.last.battery > LOW_BATTERY >= s.battery:
+            if not s.charging and self.last.battery > LOW_BATTERY >= s.battery:
                 self.notify("Kreo battery low", f"{s.battery}%: time to charge",
                             QSystemTrayIcon.Warning)
         self.last = s
 
     def quit(self):
         self.running = False
+        self.anim.stop()
         with self.lock:
             m, self.m = self.m, None
         if m:
