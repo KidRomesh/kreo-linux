@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kreo-tray v0.5 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)
+"""kreo-tray v0.6 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)
    v0.3: hotplug. Starts without the dongle, survives unplug/replug.
    v0.4: Sensor menu (angle snap, motion sync, ripple, lift-off distance, sleep).
    v0.4.1: changes made with the kreo CLI show up in the tray too: the saved
@@ -10,7 +10,12 @@
    v0.5:   USB cable support. The cable always wins over the dongle: plug it in
            and the tray switches to it (and back when you unplug it). Charging
            shows an animated battery badge and a notification. When the dongle
-           can't reach the mouse, the icon greys out."""
+           can't reach the mouse, the icon greys out.
+   v0.6:   Bluetooth support. Preference: cable > Bluetooth > dongle (the BT
+           device only exists while the mouse is really connected over BT).
+   v0.6.1: On Bluetooth the mouse only talks when a button is pressed, so the
+           tray asks for its status right after connecting (menus filled at
+           once), and the first report after connecting now notifies too."""
 import os, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from PySide6.QtCore import QObject, Signal, QTimer, QPointF, Qt
@@ -27,7 +32,11 @@ SENSOR_LABELS = [("angle_snap", "Angle snap"), ("motion_sync", "Motion sync"),
 LOW_BATTERY = 20
 RETRY_SECONDS = 2
 ACCENT = "#7b83ff"                   # moonlight periwinkle
-MODE_LABELS = {"wired": "Wired (USB cable)", "2.4GHz": "2.4GHz dongle"}
+MODE_LABELS = {"wired": "Wired (USB cable)", "2.4GHz": "2.4GHz dongle",
+               "bluetooth": "Bluetooth"}
+SWITCH_TEXT = {"wired": "Switched to the cable; the dongle is ignored while it's plugged in",
+               "bluetooth": "Connected over Bluetooth",
+               "2.4GHz": "Back on the dongle"}
 
 
 class SwitchDevice(Exception):
@@ -35,7 +44,7 @@ class SwitchDevice(Exception):
 
 
 def best_path():
-    """Cable first, then dongle: the first config interface we're allowed to open."""
+    """Cable, then Bluetooth, then dongle: the first config interface we may open."""
     for path, mode in find_devices():
         if os.access(path, os.R_OK | os.W_OK):
             return path
@@ -90,10 +99,11 @@ class KreoTray:
         self.running = True
         self.last = None
         self.ever_connected = False
-        self.mode = None                   # "wired" / "2.4GHz" while connected
+        self.mode = None                   # "wired" / "bluetooth" / "2.4GHz" while connected
         self.last_mode = None
         self.charging = None
         self.away = False                  # dongle says the mouse isn't there
+        self.fresh = False                 # no report shown yet since connecting
 
         base = QIcon.fromTheme("input-mouse")
         self.icon_on = base
@@ -103,7 +113,7 @@ class KreoTray:
         self.anim = QTimer()
         self.anim.timeout.connect(self.next_frame)
         self.tray = QSystemTrayIcon(self.icon_off)
-        self.tray.setToolTip("Kreo Hawk Pro\nWaiting for dongle…")
+        self.tray.setToolTip("Kreo Hawk Pro\nWaiting for the mouse (dongle, cable or Bluetooth)…")
 
         menu = QMenu()
         t = load_table()
@@ -250,7 +260,7 @@ class KreoTray:
         with self.lock:
             m = self.m
         if m is None:
-            self.notify("Kreo", "Mouse not connected: plug in the dongle or the cable",
+            self.notify("Kreo", "Mouse not connected: plug in the dongle or the cable, or use Bluetooth",
                         QSystemTrayIcon.Warning)
             return False
         try:
@@ -277,12 +287,15 @@ class KreoTray:
             with self.lock:
                 self.m = m
             self.bridge.connected.emit(m.path, m.mode)
+            first = m.query_status()       # BT only: don't wait for a button press
+            if first:
+                self.bridge.status.emit((first, True))
             try:
                 next_check = time.time() + RETRY_SECONDS
                 while self.running:
                     s = m.read_status(timeout=RETRY_SECONDS)
                     if s:
-                        self.bridge.status.emit(s)
+                        self.bridge.status.emit((s, False))
                     elif not os.path.exists(m.path):
                         raise OSError("device node vanished")
                     if time.time() >= next_check:
@@ -291,7 +304,7 @@ class KreoTray:
                         if best and best != m.path:
                             raise SwitchDevice()
             except (OSError, SwitchDevice):
-                pass                       # unplugged, or the cable showed up
+                pass                       # unplugged, or a better connection showed up
             with self.lock:
                 self.m = None
             try:
@@ -330,26 +343,26 @@ class KreoTray:
         self.tray.setToolTip(f"Kreo Hawk Pro · {MODE_LABELS.get(mode, mode)}\n"
                              "Connected: press the DPI button for status")
         if self.ever_connected and mode != self.last_mode:
-            self.notify(f"Kreo: {MODE_LABELS.get(mode, mode)}",
-                        "Switched to the cable; the dongle is ignored while it's plugged in"
-                        if mode == "wired" else "Back on the dongle")
+            self.notify(f"Kreo: {MODE_LABELS.get(mode, mode)}", SWITCH_TEXT.get(mode, ""))
         elif self.ever_connected:
             self.notify("Kreo reconnected", MODE_LABELS.get(mode, mode))
         self.ever_connected = True
         self.last_mode = mode
         self.last = None
+        self.fresh = True
 
     def on_disconnected(self):
         self.mode = None
         self.charging = None
         self.set_charging(False)
         self.tray.setIcon(self.icon_off)
-        self.tray.setToolTip("Kreo Hawk Pro\nDisconnected: plug in the dongle or the cable")
-        self.notify("Kreo disconnected", "Plug in the dongle or the cable; I'll reconnect automatically",
+        self.tray.setToolTip("Kreo Hawk Pro\nDisconnected: plug in the dongle or the cable, or use Bluetooth")
+        self.notify("Kreo disconnected", "Dongle, cable or Bluetooth: I'll reconnect automatically",
                     QSystemTrayIcon.Warning)
         self.last = None
 
-    def on_status(self, s):
+    def on_status(self, item):
+        s, queried = item                  # queried: we asked, nobody pressed anything
         if s == self.last:
             return
         label = MODE_LABELS.get(self.mode, self.mode or "?")
@@ -386,6 +399,10 @@ class KreoTray:
                             f"{label} · Battery {s.battery}%")
             self.charging = s.charging
 
+        if not self.last and self.fresh and not queried and self.mode == "bluetooth":
+            # BT only reports on a button press, so this first one was the user
+            self.notify(f"{dpi} DPI (stage {s.stage})", f"Battery {s.battery}%")
+        self.fresh = False
         if self.last:
             if s.stage != self.last.stage:
                 self.notify(f"{dpi} DPI (stage {s.stage})", f"Battery {s.battery}%")

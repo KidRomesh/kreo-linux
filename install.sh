@@ -28,11 +28,14 @@ EOF
 cp "$DESKTOP" "$HOME/.config/autostart/"
 
 RULES=/etc/udev/rules.d/70-kreo.rules
-if ! grep -qs 026e "$RULES"; then
-  echo "Installing udev rule for the dongle and the cable (needs sudo)..."
+# Bluetooth (BLE) devices come through uhid, so there are no USB idVendor/idProduct
+# attributes to match; the HID device name (bus 0005 = Bluetooth) is used instead.
+if ! grep -qsi 026d "$RULES"; then
+  echo "Installing udev rule for the dongle, the cable and Bluetooth (needs sudo)..."
   printf '%s\n' \
     'KERNEL=="hidraw*", ATTRS{idVendor}=="04f3", ATTRS{idProduct}=="026f", TAG+="uaccess"' \
     'KERNEL=="hidraw*", ATTRS{idVendor}=="04f3", ATTRS{idProduct}=="026e", TAG+="uaccess"' \
+    'KERNEL=="hidraw*", KERNELS=="0005:04F3:026D.*", TAG+="uaccess"' \
     | sudo tee "$RULES" >/dev/null
   sudo udevadm control --reload-rules
   sudo udevadm trigger --subsystem-match=hidraw

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kreo v0.10 - CLI for Kreo Hawk Pro (2.4GHz dongle or USB cable), built on kreolib"""
+"""kreo v0.11 - CLI for Kreo Hawk Pro (2.4GHz dongle, USB cable or Bluetooth), built on kreolib"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from kreolib import (KreoMouse, KreoError, LIGHT_MODES, NUM_STAGES, SLEEP_MINUTES,
@@ -93,7 +93,8 @@ def main():
                 print("Waiting for a status report... (press the DPI button)")
                 s = m.read_status(timeout=15)
                 if s and not s.online:
-                    print("The dongle can't reach the mouse (on the cable? asleep? off?)")
+                    print("The dongle can't reach the mouse (on the cable or Bluetooth? asleep? off?)"
+                          if m.mode == "2.4GHz" else "The mouse says it's offline (asleep?)")
                 elif s:
                     print(f"Stage {s.stage} | {s.polling_hz} Hz | Battery {s.battery}%"
                           f"{' (charging)' if s.charging else ''} | Light: {s.light_mode}")
@@ -105,6 +106,8 @@ def main():
         sys.exit(f"❌ {e}")
     except KreoError as e:
         sys.exit(f"⚠️  {e}")
+    except OSError as e:
+        sys.exit(f"⚠️  Couldn't talk to the mouse: {e} (unplugged? asleep? try again)")
 
 
 if __name__ == "__main__":

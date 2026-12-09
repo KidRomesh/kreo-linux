@@ -1,16 +1,20 @@
-"""kreolib v0.10 - control library for the Kreo Hawk Pro (2.4GHz dongle + USB cable)
+"""kreolib v0.11 - control library for the Kreo Hawk Pro (2.4GHz dongle, USB cable, Bluetooth)
    protocol: 'yuandaxin' V3, feature report 0x06
    packet:   [06][cmd][seq][flag][checksum][payload...] padded to 32 bytes
    checksum: sum of every byte except the checksum itself, & 0xFF
    flag:     01 single frame; 02 / 12 for the two DPI frames
 """
-import fcntl, glob, json, os, select, time
+import errno, fcntl, glob, json, os, select, time
 from collections import namedtuple
 
 VID_PID = "000004F3:0000026F"     # the dongle (kept for old scripts)
 VENDOR = "000004F3"
-MODES = {"0000026E": "wired", "0000026F": "2.4GHz"}   # in order of preference
-CONFIG_DESC_SIZE = 131             # dongle only; the wired one is 189 bytes
+# In order of preference. The cable always wins (plugging it in forces wired mode).
+# Bluetooth beats the dongle: the BT node (BLE via uhid) only exists while the
+# mouse is actually connected over BT, whereas the dongle's node exists whenever
+# the dongle is plugged in, even if the mouse is elsewhere (it then reports online=00).
+MODES = {"0000026E": "wired", "0000026D": "bluetooth", "0000026F": "2.4GHz"}
+CONFIG_DESC_SIZE = 131             # dongle only; wired is 189, Bluetooth 285 (unused now)
 REPORT_CMD, REPORT_STATUS, REPORT_INFO = 0x06, 0x04, 0x05
 CMD_DPI, CMD_COLORS, CMD_POLLING, CMD_LIGHT = 0x02, 0x03, 0x04, 0x06
 CMD_LOD, CMD_SLEEP, CMD_SENSOR = 0x05, 0x07, 0x08
@@ -39,6 +43,12 @@ DEFAULT_SENSOR = {"angle_snap": False, "motion_sync": True, "ripple": False,
 # online:   byte 1. The dongle keeps reporting while the mouse is away
 #           (on the cable, asleep, off) and then sends 00 with stale values.
 # charging: byte 5. 01 seen on the cable while charging, 00 on the dongle.
+# Bluetooth: one hidraw node carries mouse input AND config; the interval byte
+#           reads 08 (125 Hz) and byte 8 is 31 (01 on the cable, meaning unknown).
+#           Firmware quirk: every config write over BT comes back as GATT error
+#           0x80 (so the kernel says EIO), yet the command IS applied and GET 06
+#           flips from 06 00 to 06 01. Verified Dec 10 2026 with lighting changes.
+#           So on BT we ignore that EIO and trust the ACK, like everywhere else.
 Status = namedtuple("Status", "stage polling_hz battery light_mode online charging")
 
 
@@ -158,7 +168,7 @@ class KreoMouse:
         if path is None and devices:
             path = devices[0][0]
         if not path:
-            raise NotFound("Kreo mouse not found. Is the dongle or the cable plugged in?")
+            raise NotFound("Kreo mouse not found. Plug in the dongle or the cable, or connect it over Bluetooth.")
         self.path = path
         self.mode = dict(devices).get(path, "unknown")
         try:
@@ -205,7 +215,12 @@ class KreoMouse:
     def _send(self, cmd, payload, pad=0x00, length=None, tries=3):
         for _ in range(tries):
             pkt = self._build(cmd, payload, pad, length)
-            self._set_feature(pkt)
+            try:
+                self._set_feature(pkt)
+            except OSError as e:
+                if not (self.mode == "bluetooth" and e.errno == errno.EIO):
+                    raise              # a real error (unplugged, no permission...)
+                # BT firmware quirk (see top): the GET 06 ACK below decides
             time.sleep(0.05)
             ack = self._get_feature(REPORT_CMD, 31)
             if self.verbose:
@@ -305,8 +320,42 @@ class KreoMouse:
         s["sleep"] = minutes
         save_sensor(s)
 
+    @staticmethod
+    def _parse_status(pkt):
+        if len(pkt) < 7 or pkt[0] != REPORT_STATUS:
+            return None
+        iv, lm = pkt[3], pkt[6]
+        return Status(stage=pkt[2] + 1,
+                      polling_hz=1000 // iv if iv else 0,
+                      battery=pkt[4],
+                      light_mode=LIGHT_MODES[lm] if lm < len(LIGHT_MODES) else lm,
+                      online=pkt[1] == 0x01,
+                      charging=pkt[5] == 0x01)
+
+    def query_status(self):
+        """Ask for the status report instead of waiting for one (HIDIOCGINPUT).
+           Only tried on Bluetooth, where the mouse otherwise stays silent until a
+           button press. Returns a Status, or None if the mouse/kernel won't say."""
+        if self.mode != "bluetooth":
+            return None
+        buf = bytearray(32)
+        buf[0] = REPORT_STATUS
+        try:
+            n = fcntl.ioctl(self.fd, _ioc(0x0A, len(buf)), buf, True)   # HIDIOCGINPUT
+        except OSError:
+            return None
+        s = self._parse_status(bytes(buf[:n] if n else buf))
+        # Over BLE the characteristic can read back as zeros (04 00 00 ...) until
+        # the mouse has sent a real report; that would look like "offline".
+        # A real BT report always says online=01 with a non-zero interval.
+        if s is None or not s.online or not s.polling_hz:
+            return None
+        return s
+
     def read_status(self, timeout=None):
         """Wait for the next status report from the mouse.
+           (On Bluetooth the same node also carries mouse movement; those
+           packets are skipped.)
            Returns Status(stage 1-6, polling_hz, battery %, light_mode,
            online, charging), or None on timeout."""
         end = None if timeout is None else time.time() + timeout
@@ -315,12 +364,6 @@ class KreoMouse:
             ready, _, _ = select.select([self.fd], [], [], left)
             if not ready:
                 return None
-            pkt = os.read(self.fd, 64)
-            if len(pkt) >= 7 and pkt[0] == REPORT_STATUS:
-                iv, lm = pkt[3], pkt[6]
-                return Status(stage=pkt[2] + 1,
-                              polling_hz=1000 // iv if iv else 0,
-                              battery=pkt[4],
-                              light_mode=LIGHT_MODES[lm] if lm < len(LIGHT_MODES) else lm,
-                              online=pkt[1] == 0x01,
-                              charging=pkt[5] == 0x01)
+            s = self._parse_status(os.read(self.fd, 64))
+            if s:
+                return s
