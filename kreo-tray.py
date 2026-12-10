@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kreo-tray v0.6 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)
+"""kreo-tray v0.6.2 - KDE tray app for the Kreo Hawk Pro (kreolib + PySide6)
    v0.3: hotplug. Starts without the dongle, survives unplug/replug.
    v0.4: Sensor menu (angle snap, motion sync, ripple, lift-off distance, sleep).
    v0.4.1: changes made with the kreo CLI show up in the tray too: the saved
@@ -15,13 +15,17 @@
            device only exists while the mouse is really connected over BT).
    v0.6.1: On Bluetooth the mouse only talks when a button is pressed, so the
            tray asks for its status right after connecting (menus filled at
-           once), and the first report after connecting now notifies too."""
+           once), and the first report after connecting now notifies too.
+   v0.6.2: Single instance. Launching it again (app menu, autostart, terminal)
+           no longer starts a hidden second copy: the new launch rings the
+           running tray, which says "already running", and exits."""
 import os, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from PySide6.QtCore import QObject, Signal, QTimer, QPointF, Qt
 from PySide6.QtGui import (QIcon, QAction, QActionGroup, QColor, QPixmap, QPainter,
                            QPen, QPolygonF)
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QColorDialog
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from kreolib import (KreoMouse, KreoError, LIGHT_MODES, NUM_STAGES, find_devices,
                      POLL_INTERVAL, LOD_MM, SLEEP_MINUTES, CONFIG, COLORS_CONFIG,
                      SENSOR_CONFIG, load_table, load_colors, load_sensor)
@@ -429,10 +433,43 @@ class KreoTray:
         self.app.quit()
 
 
+INSTANCE_NAME = f"kreo-tray-{os.getuid()}"   # one tray per user
+
+
+def already_running():
+    """Ring the running tray's doorbell. True if somebody answered."""
+    sock = QLocalSocket()
+    sock.connectToServer(INSTANCE_NAME)
+    if not sock.waitForConnected(500):
+        return False
+    sock.write(b"show")
+    sock.flush()
+    sock.waitForBytesWritten(500)
+    sock.disconnectFromServer()
+    return True
+
+
 def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    KreoTray.instance = KreoTray(app)
+    if already_running():
+        print("kreo-tray is already running (look for the mouse icon in the system tray)")
+        return
+    QLocalServer.removeServer(INSTANCE_NAME)   # clear a leftover from a crash
+    server = QLocalServer()
+    server.listen(INSTANCE_NAME)
+    tray = KreoTray(app)
+
+    def on_doorbell():
+        conn = server.nextPendingConnection()
+        if conn:
+            conn.disconnectFromServer()
+            conn.deleteLater()
+        tray.notify("Kreo is already running",
+                    "Right-click the mouse icon in the system tray")
+
+    server.newConnection.connect(on_doorbell)
+    KreoTray.instance, KreoTray.server = tray, server   # keep both alive
     sys.exit(app.exec())
 
 
